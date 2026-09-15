@@ -228,11 +228,11 @@ func TestClientLoopback(t *testing.T) {
 	}
 	host.mu.Unlock()
 
-	if err := cli.SendFn(3, 0, false); err != nil {
+	if err := cli.SendFn(3, 0, true); err != nil {
 		t.Fatal(err)
 	}
 	fns := host.waitFns(t, 1)
-	if fns[0].fn != 0 {
+	if fns[0].fn != 0 || !fns[0].on {
 		t.Fatalf("fns = %+v", fns)
 	}
 

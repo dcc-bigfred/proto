@@ -20,17 +20,27 @@ var ErrAcquireTimeout = errors.New("withrottle: acquire timeout")
 // ErrUnsupported is returned for operations WiThrottle cannot express (CV programming).
 var ErrUnsupported = errors.New("withrottle: operation not supported")
 
-// ErrStealRefused is returned when the server rejects an acquire with HMSteal.
+// ErrStealRefused is returned when a steal prompt is repeated after we already answered.
 var ErrStealRefused = errors.New("withrottle: steal not supported")
 
 const acquireTimeout = 2 * time.Second
+
+// fnEchoQuietFor is how long inbound F/f echoes are ignored after we send a
+// press/release pair, so a latching F0n does not flip the local cache.
+const fnEchoQuietFor = 500 * time.Millisecond
 
 // Option configures NewClient.
 type Option func(*clientOpts)
 
 type clientOpts struct {
-	deviceID string
-	name     string
+	deviceID     string
+	name         string
+	pressRelease bool
+}
+
+type fnEchoKey struct {
+	addr uint16
+	fn   uint8
 }
 
 // WithDeviceID sets the HU identity (default proto-<8 hex>).
@@ -41,6 +51,12 @@ func WithDeviceID(id string) Option {
 // WithName sets the N name (default "proto").
 func WithName(name string) Option {
 	return func(o *clientOpts) { o.name = name }
+}
+
+// WithFunctionPressRelease emits F1<n>/F0<n> pairs instead of f (force).
+// Use this against stations that ignore the force form (RB1110).
+func WithFunctionPressRelease() Option {
+	return func(o *clientOpts) { o.pressRelease = true }
 }
 
 // Snapshot is lock-free client counters for telemetry.RegisterWithrottle.
@@ -64,16 +80,20 @@ type Client struct {
 	r    *bufio.Reader
 	wmu  sync.Mutex
 
-	mu       sync.Mutex
-	acquired map[uint16]struct{}
-	pending  map[uint16]chan struct{}
-	speed    map[uint16]uint8
-	forward  map[uint16]bool
-	fn       map[uint16]uint32
-	steal    atomic.Bool
-	hbPeriod time.Duration
-	errCh    chan error
-	closed   chan struct{}
+	mu           sync.Mutex
+	acquired     map[uint16]struct{}
+	pending      map[uint16]chan struct{}
+	speed        map[uint16]uint8
+	forward      map[uint16]bool
+	fn           map[uint16]uint32
+	stepMode     map[uint16]uint8
+	stealSent    map[uint16]struct{}
+	stealRefused map[uint16]struct{}
+	fnEchoQuiet  map[fnEchoKey]time.Time
+	pressRelease bool
+	hbPeriod     time.Duration
+	errCh        chan error
+	closed       chan struct{}
 
 	linesTx         atomic.Uint64
 	linesRx         atomic.Uint64
@@ -112,16 +132,21 @@ func NewClient(host string, port uint16, opts ...Option) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{
-		conn:     conn,
-		r:        bufio.NewReaderSize(conn, maxLineBytes),
-		acquired: map[uint16]struct{}{},
-		pending:  map[uint16]chan struct{}{},
-		speed:    map[uint16]uint8{},
-		forward:  map[uint16]bool{},
-		fn:       map[uint16]uint32{},
-		errCh:    make(chan error, 1),
-		closed:   make(chan struct{}),
-		hbPeriod: time.Duration(heartbeatSecs) * time.Second,
+		conn:         conn,
+		r:            bufio.NewReaderSize(conn, maxLineBytes),
+		acquired:     map[uint16]struct{}{},
+		pending:      map[uint16]chan struct{}{},
+		speed:        map[uint16]uint8{},
+		forward:      map[uint16]bool{},
+		fn:           map[uint16]uint32{},
+		stepMode:     map[uint16]uint8{},
+		stealSent:    map[uint16]struct{}{},
+		stealRefused: map[uint16]struct{}{},
+		fnEchoQuiet:  map[fnEchoKey]time.Time{},
+		pressRelease: cfg.pressRelease,
+		errCh:        make(chan error, 1),
+		closed:       make(chan struct{}),
+		hbPeriod:     time.Duration(heartbeatSecs) * time.Second,
 	}
 	for _, line := range []string{"N" + cfg.name, "HU" + cfg.deviceID, "*+"} {
 		if err := c.write(line); err != nil {
@@ -222,20 +247,11 @@ func (c *Client) heartbeatLoop() {
 
 func (c *Client) apply(line string) {
 	if strings.HasPrefix(line, "*") && len(line) > 1 {
-		if n, err := strconv.Atoi(line[1:]); err == nil && n > 0 {
-			c.mu.Lock()
-			c.hbPeriod = time.Duration(n) * time.Second
-			c.mu.Unlock()
-		}
+		c.applyHeartbeat(line[1:])
 		return
 	}
 	if strings.HasPrefix(line, "HM") && strings.Contains(line, "Steal") {
-		c.steal.Store(true)
-		c.mu.Lock()
-		for _, ch := range c.pending {
-			c.signal(ch)
-		}
-		c.mu.Unlock()
+		// Steal is confirmed on M…S, not HM. Do not latch the whole session.
 		return
 	}
 	cmd, ok := ParseM(line)
@@ -244,6 +260,10 @@ func (c *Client) apply(line string) {
 	}
 	addr, _, ok := ParseLocoKey(cmd.LocoKey)
 	if !ok {
+		return
+	}
+	if cmd.Op == MOpSteal {
+		c.applySteal(addr, cmd.LocoKey)
 		return
 	}
 	if cmd.Op == MOpAdd || cmd.Op == MOpAction {
@@ -264,17 +284,58 @@ func (c *Client) apply(line string) {
 		c.forward[addr] = prop[1] != '0'
 	case len(prop) >= 2 && prop[0] == 'F':
 		fn, on, ok := parsePress(prop)
-		if !ok {
+		if !ok || c.fnEchoSuppressedLocked(addr, uint8(fn)) {
 			return
 		}
 		c.setFnBits(addr, uint8(fn), on)
 	case len(prop) >= 2 && prop[0] == 'f':
 		fn, on, ok := parseForce(prop)
-		if !ok {
+		if !ok || c.fnEchoSuppressedLocked(addr, uint8(fn)) {
 			return
 		}
 		c.setFnBits(addr, uint8(fn), on)
 	}
+}
+
+func (c *Client) applyHeartbeat(rest string) {
+	if rest == "+" || rest == "-" {
+		return
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil {
+		f, ferr := strconv.ParseFloat(rest, 64)
+		if ferr != nil {
+			return
+		}
+		n = int(f)
+	}
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.hbPeriod = time.Duration(n) * time.Second
+	c.mu.Unlock()
+}
+
+func (c *Client) applySteal(addr uint16, key string) {
+	c.mu.Lock()
+	if _, sent := c.stealSent[addr]; sent {
+		c.stealRefused[addr] = struct{}{}
+		if ch, ok := c.pending[addr]; ok {
+			c.signal(ch)
+			delete(c.pending, addr)
+		}
+		c.mu.Unlock()
+		return
+	}
+	c.stealSent[addr] = struct{}{}
+	c.mu.Unlock()
+	_ = c.write("M0S" + key + propSep + key)
+}
+
+func (c *Client) fnEchoSuppressedLocked(addr uint16, fn uint8) bool {
+	until, ok := c.fnEchoQuiet[fnEchoKey{addr: addr, fn: fn}]
+	return ok && time.Now().Before(until)
 }
 
 func (c *Client) setFnBits(addr uint16, fn uint8, on bool) {
@@ -325,12 +386,13 @@ func (c *Client) ensure(addr uint16) error {
 	}
 	select {
 	case <-ch:
-		if c.steal.Load() {
-			return ErrStealRefused
-		}
 		c.mu.Lock()
+		_, refused := c.stealRefused[addr]
 		_, ok := c.acquired[addr]
 		c.mu.Unlock()
+		if refused {
+			return ErrStealRefused
+		}
 		if !ok {
 			return ErrAcquireTimeout
 		}
@@ -347,7 +409,6 @@ func (c *Client) ensure(addr uint16) error {
 }
 
 func (c *Client) SetSpeed(addr uint16, speed uint8, forward bool, speedSteps uint8) error {
-	_ = speedSteps
 	if err := c.ensure(addr); err != nil {
 		return err
 	}
@@ -356,17 +417,29 @@ func (c *Client) SetSpeed(addr uint16, speed uint8, forward bool, speedSteps uin
 	if forward {
 		dir = 1
 	}
-	if speed > 126 {
-		speed = 126
+	wire := wireSpeedForSet(speed, speedSteps)
+	if code, send := speedStepCode(speedSteps); send {
+		c.mu.Lock()
+		prev, known := c.stepMode[addr]
+		need := !known || prev != code
+		if need {
+			c.stepMode[addr] = code
+		}
+		c.mu.Unlock()
+		if need {
+			if err := c.write(fmt.Sprintf("M0A%s%ss%d", key, propSep, code)); err != nil {
+				return err
+			}
+		}
 	}
 	if err := c.write(fmt.Sprintf("M0A%s%sR%d", key, propSep, dir)); err != nil {
 		return err
 	}
-	if err := c.write(fmt.Sprintf("M0A%s%sV%d", key, propSep, speed)); err != nil {
+	if err := c.write(fmt.Sprintf("M0A%s%sV%d", key, propSep, wire)); err != nil {
 		return err
 	}
 	c.mu.Lock()
-	c.speed[addr] = speed
+	c.speed[addr] = uint8(wire)
 	c.forward[addr] = forward
 	c.mu.Unlock()
 	return nil
@@ -405,24 +478,38 @@ func (c *Client) EmergencyStop(addr uint16, forward bool) error {
 	return nil
 }
 
-func (c *Client) SendFn(addr uint16, num uint8, toggle bool) error {
+// SendFn drives function num to the absolute state on. The wire form is
+// f<state><num> (force) unless the client was built with
+// WithFunctionPressRelease, which emits the F1<num>/F0<num> pair instead.
+func (c *Client) SendFn(addr uint16, num uint8, on bool) error {
+	if num > maxFn {
+		return fmt.Errorf("withrottle: function %d out of range", num)
+	}
 	if err := c.ensure(addr); err != nil {
 		return err
 	}
-	on := true
-	c.mu.Lock()
-	bits := c.fn[addr]
-	if toggle {
-		on = bits&(1<<uint(num)) == 0
-	}
-	c.mu.Unlock()
-	state := 0
-	if on {
-		state = 1
-	}
 	key := LocoKey(addr)
-	if err := c.write(fmt.Sprintf("M0A%s%sf%d%d", key, propSep, state, int(num))); err != nil {
-		return err
+	if c.pressRelease {
+		c.mu.Lock()
+		cur := c.fn[addr]&(1<<uint(num)) != 0
+		c.fnEchoQuiet[fnEchoKey{addr: addr, fn: num}] = time.Now().Add(fnEchoQuietFor)
+		c.mu.Unlock()
+		if cur != on {
+			if err := c.write(fmt.Sprintf("M0A%s%sF1%d", key, propSep, num)); err != nil {
+				return err
+			}
+			if err := c.write(fmt.Sprintf("M0A%s%sF0%d", key, propSep, num)); err != nil {
+				return err
+			}
+		}
+	} else {
+		state := 0
+		if on {
+			state = 1
+		}
+		if err := c.write(fmt.Sprintf("M0A%s%sf%d%d", key, propSep, state, num)); err != nil {
+			return err
+		}
 	}
 	c.mu.Lock()
 	c.setFnBits(addr, num, on)

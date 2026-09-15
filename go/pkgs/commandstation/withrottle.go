@@ -19,10 +19,13 @@ type WiThrottle struct {
 }
 
 // NewWiThrottle dials host:port as a WiThrottle throttle. port 0 uses 12090.
+// Function commands use press/release (F) because RB1110 ignores the force
+// form (f); extra WiThrottle options are applied after that default.
 func NewWiThrottle(host string, port uint16, opts ...withrottle.Option) (*WiThrottle, error) {
 	if port == 0 {
 		port = withrottle.DefaultPort
 	}
+	opts = append([]withrottle.Option{withrottle.WithFunctionPressRelease()}, opts...)
 	c, err := withrottle.NewClient(host, port, opts...)
 	if err != nil {
 		return nil, err
@@ -56,8 +59,8 @@ func (w *WiThrottle) EmergencyStop(addr LocoAddr, forward bool) error {
 	return w.mapErr(w.c.EmergencyStop(uint16(addr), forward))
 }
 
-func (w *WiThrottle) SendFn(_ Mode, addr LocoAddr, num FuncNum, toggle bool) error {
-	return w.mapErr(w.c.SendFn(uint16(addr), uint8(num), toggle))
+func (w *WiThrottle) SendFn(_ Mode, addr LocoAddr, num FuncNum, on bool) error {
+	return w.mapErr(w.c.SendFn(uint16(addr), uint8(num), on))
 }
 
 func (w *WiThrottle) ListFunctions(addr LocoAddr) ([]int, error) {

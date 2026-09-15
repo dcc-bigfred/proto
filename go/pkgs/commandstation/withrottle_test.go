@@ -10,9 +10,16 @@ import (
 	"github.com/dcc-bigfred/proto/go/pkgs/withrottle"
 )
 
+type fnCall struct {
+	Addr uint16
+	Fn   uint8
+	On   bool
+}
+
 type wtHost struct {
 	mu     sync.Mutex
 	speeds []drive.LocoState
+	fns    []fnCall
 	locos  map[uint16]drive.LocoState
 	power  *bool
 }
@@ -29,7 +36,26 @@ func (h *wtHost) SetSpeed(_ drive.ClientID, addr uint16, speed uint8, forward bo
 	h.speeds = append(h.speeds, st)
 	return nil
 }
-func (h *wtHost) SetFunction(drive.ClientID, uint16, uint8, bool) error { return nil }
+func (h *wtHost) SetFunction(_ drive.ClientID, addr uint16, fn uint8, on bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.locos == nil {
+		h.locos = map[uint16]drive.LocoState{}
+	}
+	st := h.locos[addr]
+	st.Addr = addr
+	if st.Steps == 0 {
+		st.Steps = 128
+	}
+	if on {
+		st.Functions |= 1 << fn
+	} else {
+		st.Functions &^= 1 << fn
+	}
+	h.locos[addr] = st
+	h.fns = append(h.fns, fnCall{Addr: addr, Fn: fn, On: on})
+	return nil
+}
 func (h *wtHost) LocoState(addr uint16) (drive.LocoState, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -84,8 +110,37 @@ func TestNewWiThrottleLoopback(t *testing.T) {
 		t.Fatalf("speeds = %+v", speeds)
 	}
 
+	if err := st.SendFn(MainTrackMode, 3, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		ok := len(host.fns) > 0 && host.fns[len(host.fns)-1] == (fnCall{Addr: 3, Fn: 0, On: true})
+		host.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := st.SendFn(MainTrackMode, 3, 0, false); err != nil {
 		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		ok := len(host.fns) >= 2 && host.fns[len(host.fns)-1] == (fnCall{Addr: 3, Fn: 0, On: false})
+		host.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	host.mu.Lock()
+	fns := append([]fnCall(nil), host.fns...)
+	host.mu.Unlock()
+	if len(fns) < 2 || fns[0] != (fnCall{Addr: 3, Fn: 0, On: true}) || fns[len(fns)-1] != (fnCall{Addr: 3, Fn: 0, On: false}) {
+		t.Fatalf("SetFunction = %+v", fns)
 	}
 
 	if err := st.SetTrackPower(true); err != nil {

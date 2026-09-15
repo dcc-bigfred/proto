@@ -56,3 +56,32 @@ func ParseSpeedValue(prop string) (wireSpeed int, estop bool, ok bool) {
 	}
 	return int(speed), false, true
 }
+
+// wireSpeedForSet maps Station.SetSpeed's DCC step onto the V wire value.
+// 128-step (and unknown) layouts keep the historical clamp so V bytes stay
+// identical; 14/28-step layouts scale onto 0,2…126 via WireSpeedFromDCC.
+func wireSpeedForSet(speed, speedSteps uint8) int {
+	switch speedSteps {
+	case 14, 28:
+		return WireSpeedFromDCC(speed, uint(speedSteps))
+	default:
+		if speed > 126 {
+			return 126
+		}
+		return int(speed)
+	}
+}
+
+// speedStepCode is the WiThrottle s payload. send is false for 128-step so
+// SetSpeed stays byte-identical on the common path (the acquire dump already
+// advertised s1).
+func speedStepCode(steps uint8) (code uint8, send bool) {
+	switch steps {
+	case 14:
+		return 8, true
+	case 28:
+		return 2, true
+	default:
+		return 1, false
+	}
+}
