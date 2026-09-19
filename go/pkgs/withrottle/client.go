@@ -17,13 +17,28 @@ import (
 // ErrAcquireTimeout is returned when the server never acks M+ within acquireTimeout.
 var ErrAcquireTimeout = errors.New("withrottle: acquire timeout")
 
+// ErrLocoLimit is returned when the station rejects M+ with an HM "Max locos"
+// alert, or when all 10 MultiThrottle instances ('0'–'9') are already assigned.
+var ErrLocoLimit = errors.New("withrottle: command station loco limit exceeded")
+
 // ErrUnsupported is returned for operations WiThrottle cannot express (CV programming).
 var ErrUnsupported = errors.New("withrottle: operation not supported")
 
 // ErrStealRefused is returned when a steal prompt is repeated after we already answered.
 var ErrStealRefused = errors.New("withrottle: steal not supported")
 
-const acquireTimeout = 2 * time.Second
+// acquireTimeout is how long ensure waits for M+ (or HM Max locos / M…S).
+// JMRI acks in milliseconds; RB1110 often bursts the whole acquire dump
+// ~2.5s after M+, so 2s timed out on a live station and every later
+// SendFn/SetSpeed failed with ErrAcquireTimeout.
+const acquireTimeout = 5 * time.Second
+
+// MultiThrottle instance letters assigned one-per-acquired-address so that
+// SendFn's "*" key cannot broadcast across other locos on this TCP session.
+const (
+	throttleIDMin byte = '0'
+	throttleIDMax byte = '9'
+)
 
 // fnEchoQuietFor is how long inbound F/f echoes are ignored after we send a
 // press/release pair, so a latching F0n does not flip the local cache.
@@ -90,6 +105,9 @@ type Client struct {
 	stealSent    map[uint16]struct{}
 	stealRefused map[uint16]struct{}
 	fnEchoQuiet  map[fnEchoKey]time.Time
+	acquireErr   map[uint16]error
+	throttleID   map[uint16]byte
+	byThrottle   map[byte]uint16
 	pressRelease bool
 	hbPeriod     time.Duration
 	errCh        chan error
@@ -143,6 +161,9 @@ func NewClient(host string, port uint16, opts ...Option) (*Client, error) {
 		stealSent:    map[uint16]struct{}{},
 		stealRefused: map[uint16]struct{}{},
 		fnEchoQuiet:  map[fnEchoKey]time.Time{},
+		acquireErr:   map[uint16]error{},
+		throttleID:   map[uint16]byte{},
+		byThrottle:   map[byte]uint16{},
 		pressRelease: cfg.pressRelease,
 		errCh:        make(chan error, 1),
 		closed:       make(chan struct{}),
@@ -250,20 +271,26 @@ func (c *Client) apply(line string) {
 		c.applyHeartbeat(line[1:])
 		return
 	}
-	if strings.HasPrefix(line, "HM") && strings.Contains(line, "Steal") {
-		// Steal is confirmed on M…S, not HM. Do not latch the whole session.
+	if strings.HasPrefix(line, "HM") {
+		// Alerts are not M-lines. Steal is handled on M…S; Max locos fails the
+		// pending acquire so the caller is not stuck until acquireTimeout.
+		c.applyHM(line[2:])
 		return
 	}
 	cmd, ok := ParseM(line)
 	if !ok {
 		return
 	}
-	addr, _, ok := ParseLocoKey(cmd.LocoKey)
+	addr, ok := c.resolveAddr(cmd)
 	if !ok {
 		return
 	}
 	if cmd.Op == MOpSteal {
 		c.applySteal(addr, cmd.LocoKey)
+		return
+	}
+	if cmd.Op == MOpRemove {
+		c.releaseThrottle(addr)
 		return
 	}
 	if cmd.Op == MOpAdd || cmd.Op == MOpAction {
@@ -317,10 +344,55 @@ func (c *Client) applyHeartbeat(rest string) {
 	c.mu.Unlock()
 }
 
+func (c *Client) applyHM(msg string) {
+	if strings.Contains(msg, "Steal") {
+		// Steal is confirmed on M…S, not HM. Do not latch the whole session.
+		return
+	}
+	// RB1110: "HMMax locos (10) exceeded, 9728 not added!" — the loco table is
+	// global across WiThrottle sessions. Without this, ensure waits 5s and
+	// returns a generic timeout.
+	if !strings.Contains(strings.ToLower(msg), "max locos") {
+		return
+	}
+	addr, ok := parseMaxLocosAddr(msg)
+	if !ok {
+		return
+	}
+	c.failPending(addr, ErrLocoLimit)
+}
+
+func parseMaxLocosAddr(msg string) (uint16, bool) {
+	const suffix = " not added!"
+	i := strings.LastIndex(msg, ",")
+	if i < 0 {
+		return 0, false
+	}
+	rest := strings.TrimSpace(msg[i+1:])
+	rest = strings.TrimSuffix(rest, suffix)
+	n, err := strconv.ParseUint(strings.TrimSpace(rest), 10, 16)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return uint16(n), true
+}
+
+func (c *Client) failPending(addr uint16, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acquireErr[addr] = err
+	c.releaseThrottleLocked(addr)
+	if ch, ok := c.pending[addr]; ok {
+		c.signal(ch)
+		delete(c.pending, addr)
+	}
+}
+
 func (c *Client) applySteal(addr uint16, key string) {
 	c.mu.Lock()
 	if _, sent := c.stealSent[addr]; sent {
 		c.stealRefused[addr] = struct{}{}
+		c.releaseThrottleLocked(addr)
 		if ch, ok := c.pending[addr]; ok {
 			c.signal(ch)
 			delete(c.pending, addr)
@@ -329,8 +401,12 @@ func (c *Client) applySteal(addr uint16, key string) {
 		return
 	}
 	c.stealSent[addr] = struct{}{}
+	id, ok := c.throttleID[addr]
 	c.mu.Unlock()
-	_ = c.write("M0S" + key + propSep + key)
+	if !ok {
+		return
+	}
+	_ = c.write(mLine(id, 'S', key, key))
 }
 
 func (c *Client) fnEchoSuppressedLocked(addr uint16, fn uint8) bool {
@@ -351,6 +427,9 @@ func (c *Client) setFnBits(addr uint16, fn uint8, on bool) {
 func (c *Client) noteAcquired(addr uint16) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, ok := c.throttleID[addr]; !ok {
+		return
+	}
 	c.acquired[addr] = struct{}{}
 	if ch, ok := c.pending[addr]; ok {
 		c.signal(ch)
@@ -366,34 +445,110 @@ func (c *Client) signal(ch chan struct{}) {
 	}
 }
 
+func mLine(id byte, op byte, key, payload string) string {
+	return "M" + string(id) + string(op) + key + propSep + payload
+}
+
+func (c *Client) resolveAddr(cmd MCommand) (uint16, bool) {
+	if addr, _, ok := ParseLocoKey(cmd.LocoKey); ok {
+		return addr, true
+	}
+	if cmd.LocoKey != fnAllKey {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	addr, ok := c.byThrottle[cmd.ThrottleID]
+	return addr, ok
+}
+
+// throttleFor returns the MultiThrottle instance for addr, allocating the
+// lowest free '0'–'9' when this address is new. ErrLocoLimit if the pool is full.
+func (c *Client) throttleFor(addr uint16) (byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.allocThrottleLocked(addr)
+}
+
+func (c *Client) allocThrottleLocked(addr uint16) (byte, error) {
+	if id, ok := c.throttleID[addr]; ok {
+		return id, nil
+	}
+	for id := throttleIDMin; id <= throttleIDMax; id++ {
+		if _, used := c.byThrottle[id]; !used {
+			c.throttleID[addr] = id
+			c.byThrottle[id] = addr
+			return id, nil
+		}
+	}
+	return 0, ErrLocoLimit
+}
+
+func (c *Client) releaseThrottle(addr uint16) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.releaseThrottleLocked(addr)
+}
+
+func (c *Client) releaseThrottleLocked(addr uint16) {
+	if id, ok := c.throttleID[addr]; ok {
+		delete(c.byThrottle, id)
+		delete(c.throttleID, addr)
+	}
+	delete(c.acquired, addr)
+}
+
 func (c *Client) ensure(addr uint16) error {
+	// Lazy M«id»+; RB1110 may take seconds to ack (see acquireTimeout).
 	c.mu.Lock()
 	if _, ok := c.acquired[addr]; ok {
 		c.mu.Unlock()
 		return nil
 	}
 	ch, waiting := c.pending[addr]
+	var id byte
 	if !waiting {
+		var err error
+		id, err = c.allocThrottleLocked(addr)
+		if err != nil {
+			c.mu.Unlock()
+			return err
+		}
 		ch = make(chan struct{})
 		c.pending[addr] = ch
 	}
 	c.mu.Unlock()
 	if !waiting {
 		key := LocoKey(addr)
-		if err := c.write("M0+" + key + propSep + key); err != nil {
+		if err := c.write(mLine(id, '+', key, key)); err != nil {
+			c.mu.Lock()
+			c.releaseThrottleLocked(addr)
+			if c.pending[addr] == ch {
+				c.signal(ch)
+				delete(c.pending, addr)
+			}
+			c.mu.Unlock()
 			return err
 		}
 	}
 	select {
 	case <-ch:
 		c.mu.Lock()
+		fail := c.acquireErr[addr]
+		delete(c.acquireErr, addr)
 		_, refused := c.stealRefused[addr]
 		_, ok := c.acquired[addr]
 		c.mu.Unlock()
+		if fail != nil {
+			c.releaseThrottle(addr)
+			return fail
+		}
 		if refused {
+			c.releaseThrottle(addr)
 			return ErrStealRefused
 		}
 		if !ok {
+			c.releaseThrottle(addr)
 			return ErrAcquireTimeout
 		}
 		return nil
@@ -403,6 +558,7 @@ func (c *Client) ensure(addr uint16) error {
 		if c.pending[addr] == ch {
 			delete(c.pending, addr)
 		}
+		c.releaseThrottleLocked(addr)
 		c.mu.Unlock()
 		return ErrAcquireTimeout
 	}
@@ -412,6 +568,12 @@ func (c *Client) SetSpeed(addr uint16, speed uint8, forward bool, speedSteps uin
 	if err := c.ensure(addr); err != nil {
 		return err
 	}
+	id, err := c.throttleFor(addr)
+	if err != nil {
+		return err
+	}
+	// V/R stay on the specific L/S key. RB1110 honors those; only F/f for
+	// F10+ require the throttle wildcard (see SendFn).
 	key := LocoKey(addr)
 	dir := 0
 	if forward {
@@ -427,15 +589,15 @@ func (c *Client) SetSpeed(addr uint16, speed uint8, forward bool, speedSteps uin
 		}
 		c.mu.Unlock()
 		if need {
-			if err := c.write(fmt.Sprintf("M0A%s%ss%d", key, propSep, code)); err != nil {
+			if err := c.write(mLine(id, 'A', key, "s"+strconv.Itoa(int(code)))); err != nil {
 				return err
 			}
 		}
 	}
-	if err := c.write(fmt.Sprintf("M0A%s%sR%d", key, propSep, dir)); err != nil {
+	if err := c.write(mLine(id, 'A', key, "R"+strconv.Itoa(dir))); err != nil {
 		return err
 	}
-	if err := c.write(fmt.Sprintf("M0A%s%sV%d", key, propSep, wire)); err != nil {
+	if err := c.write(mLine(id, 'A', key, "V"+strconv.Itoa(int(wire)))); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -462,13 +624,16 @@ func (c *Client) GetSpeed(addr uint16) (uint8, bool, error) {
 	return speed, forward, nil
 }
 
-// EmergencyStop sends M0A«key»<;>X (WiThrottle per-loco e-stop).
+// EmergencyStop sends M«id»A«key»<;>X (WiThrottle per-loco e-stop).
 func (c *Client) EmergencyStop(addr uint16, forward bool) error {
 	if err := c.ensure(addr); err != nil {
 		return err
 	}
-	key := LocoKey(addr)
-	if err := c.write(fmt.Sprintf("M0A%s%sX", key, propSep)); err != nil {
+	id, err := c.throttleFor(addr)
+	if err != nil {
+		return err
+	}
+	if err := c.write(mLine(id, 'A', LocoKey(addr), "X")); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -478,9 +643,17 @@ func (c *Client) EmergencyStop(addr uint16, forward bool) error {
 	return nil
 }
 
-// SendFn drives function num to the absolute state on. The wire form is
-// f<state><num> (force) unless the client was built with
-// WithFunctionPressRelease, which emits the F1<num>/F0<num> pair instead.
+// SendFn drives function num to the absolute state on.
+//
+// Wire form: f<state><num> (force) unless WithFunctionPressRelease is set,
+// in which case a F1<num>/F0<num> press/release pair is sent (RB1110 ignores f).
+//
+// The loco key is * (all locos on this MultiThrottle instance). RB1110 applies
+// F0–F9 on a specific key (M0AL9728<;>F15) but drops two-digit commands on
+// that key (M0AL9728<;>F110). The same payload on * (M«id»A*<;>F110) sets
+// F10–F28. Each acquired address owns its own instance ('0'–'9'), so * does
+// not broadcast to other locos on this TCP session. Acquire still uses the
+// specific L/S key.
 func (c *Client) SendFn(addr uint16, num uint8, on bool) error {
 	if num > maxFn {
 		return fmt.Errorf("withrottle: function %d out of range", num)
@@ -488,17 +661,20 @@ func (c *Client) SendFn(addr uint16, num uint8, on bool) error {
 	if err := c.ensure(addr); err != nil {
 		return err
 	}
-	key := LocoKey(addr)
+	id, err := c.throttleFor(addr)
+	if err != nil {
+		return err
+	}
 	if c.pressRelease {
 		c.mu.Lock()
 		cur := c.fn[addr]&(1<<uint(num)) != 0
 		c.fnEchoQuiet[fnEchoKey{addr: addr, fn: num}] = time.Now().Add(fnEchoQuietFor)
 		c.mu.Unlock()
 		if cur != on {
-			if err := c.write(fmt.Sprintf("M0A%s%sF1%d", key, propSep, num)); err != nil {
+			if err := c.write(mLine(id, 'A', fnAllKey, fmt.Sprintf("F1%d", num))); err != nil {
 				return err
 			}
-			if err := c.write(fmt.Sprintf("M0A%s%sF0%d", key, propSep, num)); err != nil {
+			if err := c.write(mLine(id, 'A', fnAllKey, fmt.Sprintf("F0%d", num))); err != nil {
 				return err
 			}
 		}
@@ -507,7 +683,7 @@ func (c *Client) SendFn(addr uint16, num uint8, on bool) error {
 		if on {
 			state = 1
 		}
-		if err := c.write(fmt.Sprintf("M0A%s%sf%d%d", key, propSep, state, num)); err != nil {
+		if err := c.write(mLine(id, 'A', fnAllKey, fmt.Sprintf("f%d%d", state, num))); err != nil {
 			return err
 		}
 	}
@@ -550,6 +726,22 @@ func (c *Client) SetTrackPower(on bool) error {
 }
 
 func (c *Client) CleanUp() error {
+	// Release each acquired loco before Q. RB1110 keeps a global table of 10
+	// WiThrottle locos; Q alone can leave entries until the heartbeat expires,
+	// after which the next session hits HM Max locos.
+	c.mu.Lock()
+	type locoID struct {
+		addr uint16
+		id   byte
+	}
+	locos := make([]locoID, 0, len(c.throttleID))
+	for addr, id := range c.throttleID {
+		locos = append(locos, locoID{addr: addr, id: id})
+	}
+	c.mu.Unlock()
+	for _, l := range locos {
+		_ = c.write(mLine(l.id, '-', LocoKey(l.addr), "r"))
+	}
 	_ = c.write("Q")
 	return c.conn.Close()
 }

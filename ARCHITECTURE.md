@@ -80,6 +80,14 @@ LNWI / RB1110). CV ops return `ErrUnsupported`. Device id defaults to
 `proto-<8 hex>`. Scan the LAN with `WiThrottleAutodetection` (TCP 12090,
 URI `withrottle://host:port`), then `Open(c.URI)`.
 
+### One MultiThrottle instance per acquired address
+
+The outbound WiThrottle `Client` may hold several DCC addresses on one TCP
+session. Each address is assigned its own MultiThrottle instance (`0`–`9`)
+so function commands that use `*` (`M«id»A*<;>F…`, required for F10+ on
+RB1110) do not apply to the other addresses on the connection. An 11th
+parallel acquire returns `ErrLocoLimit`. Details: [`docs/protos/withrottle.md`](docs/protos/withrottle.md) §18.3.
+
 ## Go server (`DriveHost`)
 
 Shared by Z21 and WiThrottle. BigFred will later wrap this around

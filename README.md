@@ -30,7 +30,7 @@ Go provides connected **clients** and test **servers** — documented on [pkg.go
 | Z21 `Station` client | ✅ | — | `Open("z21://…")` / `NewZ21Roco` |
 | Z21 server (`Listen`) | ✅ | 🧪 | Rust crate is experimental |
 | WiThrottle protocol | ✅ | ✅ | Handshake, acquire, drive, fn, e-stop, track power |
-| WiThrottle `Station` client | ✅ | — | `Open("withrottle://…")` / JMRI, DCC-EX, LNWI, RB1110 |
+| WiThrottle `Station` client | ✅ | — | `Open("withrottle://…")` / JMRI, DCC-EX, LNWI, RB1110; [one MultiThrottle instance per acquired address](docs/protos/withrottle.md#183-one-multithrottle-instance-per-acquired-address) |
 | WiThrottle server | ✅ | 🧪 | Rust crate is experimental |
 | LocoNet framing + gateway | ✅ | 🧪 | Rust gateway is a stub |
 | LocoNet `Station` client | ✅ | — | `Open("serial://…" / "loconet-tcp://…" / "lbserver://…")` |

@@ -143,6 +143,26 @@ func TestNewWiThrottleLoopback(t *testing.T) {
 		t.Fatalf("SetFunction = %+v", fns)
 	}
 
+	if err := st.SendFn(MainTrackMode, 3, 10, true); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		ok := len(host.fns) > 0 && host.fns[len(host.fns)-1] == (fnCall{Addr: 3, Fn: 10, On: true})
+		host.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	host.mu.Lock()
+	lastFn := host.fns[len(host.fns)-1]
+	host.mu.Unlock()
+	if lastFn != (fnCall{Addr: 3, Fn: 10, On: true}) {
+		t.Fatalf("SetFunction F10 = %+v", lastFn)
+	}
+
 	if err := st.SetTrackPower(true); err != nil {
 		t.Fatal(err)
 	}
@@ -191,5 +211,62 @@ func TestNewWiThrottleLoopback(t *testing.T) {
 	}
 	if snap := st.Metrics(); snap.LinesTx == 0 {
 		t.Fatal("expected client traffic in Metrics")
+	}
+}
+
+func TestNewWiThrottleTwoLocosFunctionsStayIsolated(t *testing.T) {
+	host := &wtHost{}
+	srv, err := withrottle.Listen("127.0.0.1:0", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	tcp := srv.Addr().(*net.TCPAddr)
+	st, err := NewWiThrottle("127.0.0.1", uint16(tcp.Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CleanUp() })
+
+	if err := st.SetSpeed(3, 10, true, 128); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSpeed(128, 20, true, 128); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SendFn(MainTrackMode, 128, 10, true); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		ok := false
+		for _, call := range host.fns {
+			if call == (fnCall{Addr: 128, Fn: 10, On: true}) {
+				ok = true
+				break
+			}
+		}
+		host.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	host.mu.Lock()
+	fns := append([]fnCall(nil), host.fns...)
+	host.mu.Unlock()
+	saw128 := false
+	for _, call := range fns {
+		if call.Addr == 3 && call.Fn == 10 {
+			t.Fatalf("F10 leaked to addr 3: %+v", fns)
+		}
+		if call == (fnCall{Addr: 128, Fn: 10, On: true}) {
+			saw128 = true
+		}
+	}
+	if !saw128 {
+		t.Fatalf("missing F10 on 128: %+v", fns)
 	}
 }

@@ -496,11 +496,17 @@ struct mirrors the JSON schema in “Layer 1”.
 
 ### P6.5 — WiThrottle `Station` client hardening
 
+**Client behaviour:** the outbound `withrottle.Client` assigns each acquired
+address its own MultiThrottle instance (`0`–`9`) so `M«id»A*<;>F…` does not
+broadcast functions across other addresses on the same TCP session. See
+[`ARCHITECTURE.md`](../ARCHITECTURE.md)
+and [`docs/protos/withrottle.md`](../docs/protos/withrottle.md) §18.3.
+
 `go/withrottle/client.go`:
 
 - **Acquire.** `ensure` waits on a per-address `chan struct{}` that `apply`
   closes when it sees the server's `M0+<key><;>` acquire reply (or the first
-  `M0A<key>` state line). After `acquireTimeout = 2 * time.Second` it
+  `M0A<key>` state line). After `acquireTimeout` (5 s for slow RB1110 dumps) it
   returns `ErrAcquireTimeout` (new sentinel in `withrottle`) and does **not**
   mark the loco acquired. `HMSteal…` / `M0S` reply → `commandstation.ErrSlotInUse`.
 - **Device id.** `NewClient(host, port, opts ...Option)` with

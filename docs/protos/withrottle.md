@@ -918,6 +918,7 @@ and field experience:
 | Function state | Track `F0`–`F31` locally — server notifications may arrive from other controllers |
 | Negative `V` | Treat as E-stop indication during loco acquisition |
 | LNWI quirks | Strip `AT+CIPSENDBUF=` prefix; ignore `PFC`; expect occasional garbage lines |
+| RB1110 quirks | See §18.2 |
 | Unknown lines | Ignore and continue — forward compatibility |
 
 ### 18.1 Suggested parser structure
@@ -927,6 +928,54 @@ and field experience:
    `processCommand()` ordering is a useful reference.
 3. For `M` messages, branch on **character index 2** (`+`, `−`, `S`, `A`, `L`).
 4. Split remaining fields on `<;>` then parse action letter (`V`, `F`, …).
+
+### 18.2 RailBOX RB1110 (outbound `Client`)
+
+Field notes from `proto/go/pkgs/withrottle` against firmware that identifies
+as `HTRB1110` (TCP 12090). Other servers (JMRI) accept the same client
+bytes.
+
+**Functions — use `*` on the instance that owns the address.** After acquire
+(`M«id»+L9728<;>L9728`), F0–F9 work on the specific key (`M0AL9728<;>F15`).
+F10+ in that form (`M0AL9728<;>F110`) does not change DCC (confirmed via
+Z21 `LAN_X_GET_LOCO_INFO` on the same station). The JMRI wildcard applies
+the same payload to every loco on **that MultiThrottle instance**, and
+RB1110 honors it:
+
+```text
+M0A*<;>F110
+M0A*<;>F010
+```
+
+The outbound Go client assigns each acquired address its own instance
+(`0`–`9`), so the wildcard cannot affect other addresses on the same TCP
+session. Speed, direction, and e-stop stay on the specific key
+(`M«id»AL9728<;>V…`); those work.
+
+**Force `f` is ignored.** Use press/release `F` (BigFred's `NewWiThrottle`
+default). Hex (`F1A`) is not F10 — RB1110 treats a non-digit as F0.
+
+**Acquire is slow.** The `M0+` dump (F00…F028, `s1`) often arrives as one
+burst ~2.5 s later. A 2 s client timeout surfaces as `withrottle: acquire
+timeout` on every later `SendFn`/`SetSpeed`. The Go client waits **5 s**.
+
+**Loco table is global, size 10.** `HMMax locos (10) exceeded, 9728 not
+added!` means the station will not ack `M0+`. Entries linger if the client
+disconnects without `M0-…<;>r`. `Client.CleanUp` sends those releases then
+`Q`.
+
+### 18.3 One MultiThrottle instance per acquired address
+
+JMRI WiThrottle allows several loco addresses on one TCP session, either as
+repeated `M0+` on a single instance or as separate instances (`M0`…`M9`).
+`*` in an action means every loco **on that instance**.
+
+The outbound Go `withrottle.Client` keeps many acquired addresses on one
+connection and assigns each address its own MultiThrottle instance
+(`'0'`–`'9'`). Function commands therefore use `M«id»A*<;>F…` without
+broadcasting to the other addresses on the session. Ten instances is a
+hard cap; an 11th acquire returns `ErrLocoLimit`. `CleanUp` sends
+`M«id»-«key»<;>r` for each assignment, then `Q`.
 
 ---
 
@@ -993,7 +1042,7 @@ The realized mapping from WiThrottle commands to `dcc-bus` intents:
 | Pairing (F-key + device-name code) | ✅ Planned |
 | Roster from allowed vehicles | ✅ Planned |
 | Turnouts / routes / fast clock / advanced consists | ❌ v1 ignores client cmds; not emitted |
-| WiThrottle client | ❌ Not implemented |
+| WiThrottle outbound client (`NewWiThrottle`) | ✅ One MultiThrottle instance per acquired address — §18.3 |
 | Coexist with Engine Driver on RB1110 | ✅ Different ports — Z21 **21105** vs WiThrottle **12090** |
 | Replace Engine Driver | N/A — complementary protocols |
 

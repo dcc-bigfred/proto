@@ -533,4 +533,16 @@ func TestParsePressForceMode(t *testing.T) {
 	if !ok || fn != 2 || !mom {
 		t.Fatalf("parseMode m12: %d %v %v", fn, mom, ok)
 	}
+	fn, pressed, ok = parsePress("F110")
+	if !ok || fn != 10 || !pressed {
+		t.Fatalf("parsePress F110: %d %v %v", fn, pressed, ok)
+	}
+	fn, pressed, ok = parsePress("F010")
+	if !ok || fn != 10 || pressed {
+		t.Fatalf("parsePress F010: %d %v %v", fn, pressed, ok)
+	}
+	fn, on, ok = parseForce("f128")
+	if !ok || fn != 28 || !on {
+		t.Fatalf("parseForce f128: %d %v %v", fn, on, ok)
+	}
 }

@@ -13,6 +13,10 @@ const (
 	entrySep   = `]\[`
 	segmentSep = "}|{"
 	maxFn      = 31
+	// fnAllKey is MultiThrottle "*" (every loco on this instance). SendFn uses
+	// it because RB1110 drops F10+ on a specific L/S key. The outbound Client
+	// assigns one instance per acquired address, so * cannot leak to others.
+	fnAllKey = "*"
 )
 
 // MOp is the operation letter in an M command (M«id»«op»…).
@@ -90,6 +94,9 @@ func LocoKey(addr uint16) string {
 }
 
 func parseFnDigits(prop string) (fn int, bit bool, ok bool) {
+	// Remaining decimal digits after the 0/1 state bit, no padding: F15 is F5,
+	// F110 is F10 (JMRI). The RB1110 bug is on receive of specific-key F110,
+	// not in this parser.
 	if len(prop) < 2 {
 		return 0, false, false
 	}

@@ -19,8 +19,13 @@ type WiThrottle struct {
 }
 
 // NewWiThrottle dials host:port as a WiThrottle throttle. port 0 uses 12090.
-// Function commands use press/release (F) because RB1110 ignores the force
-// form (f); extra WiThrottle options are applied after that default.
+//
+// Defaults chosen for RailBOX RB1110 (also fine on JMRI):
+//   - press/release F, not force f (RB1110 ignores f);
+//   - SendFn addresses * not L/S on the MultiThrottle instance assigned to
+//     that address (RB1110 ignores F10+ on a specific key).
+//
+// Extra withrottle.Option values are applied after that default.
 func NewWiThrottle(host string, port uint16, opts ...withrottle.Option) (*WiThrottle, error) {
 	if port == 0 {
 		port = withrottle.DefaultPort
