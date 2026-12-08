@@ -198,6 +198,16 @@ func (s *Server) HasSession(client drive.ClientID) bool {
 	return s.sessionByID(client) != nil
 }
 
+// RemoteAddr returns the peer address of client's live TCP session, or nil
+// when there is none. Safe to call from the host hooks, OnConnect included.
+func (s *Server) RemoteAddr(client drive.ClientID) net.Addr {
+	sess := s.sessionByID(client)
+	if sess == nil {
+		return nil
+	}
+	return sess.conn.RemoteAddr()
+}
+
 // NotifyLocoState pushes M…A V/R/F lines to sessions that acquired addr.
 func (s *Server) NotifyLocoState(st drive.LocoState) {
 	s.notifyLocoState(st, "")

@@ -410,6 +410,40 @@ func TestRepeatedHUSameSessionFiresOnConnectOnce(t *testing.T) {
 	}
 }
 
+// addrHost asks the server for the peer address from inside OnConnect.
+type addrHost struct {
+	gateHost
+	srv  chan *Server
+	seen chan net.Addr
+}
+
+func (h *addrHost) OnConnect(id drive.ClientID, _ string) {
+	srv := <-h.srv
+	h.seen <- srv.RemoteAddr(id)
+}
+
+func TestRemoteAddrInOnConnect(t *testing.T) {
+	h := &addrHost{gateHost: gateHost{proceed: true}, srv: make(chan *Server, 1), seen: make(chan net.Addr, 1)}
+	srv, err := Listen("127.0.0.1:0", h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	h.srv <- srv
+	conn, _ := wtDialHU(t, srv, "addr")
+	select {
+	case got := <-h.seen:
+		if got == nil || got.String() != conn.LocalAddr().String() {
+			t.Fatalf("RemoteAddr = %v, want %v", got, conn.LocalAddr())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnConnect did not run")
+	}
+	if got := srv.RemoteAddr("withrottle:nobody"); got != nil {
+		t.Fatalf("RemoteAddr of an unknown client = %v, want nil", got)
+	}
+}
+
 func TestFormatRosterLineSorted(t *testing.T) {
 	got := FormatRosterLine([]RosterEntry{{Name: "B", Addr: 200}, {Name: "A", Addr: 3}})
 	want := `RL2]\[A}|{3}|{S]\[B}|{200}|{L`
